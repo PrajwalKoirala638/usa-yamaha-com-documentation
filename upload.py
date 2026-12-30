@@ -17,7 +17,12 @@
 #    but can be read is kept and uploaded unchanged. With no memory limit, a PDF that gives a bad compressed
 #    copy on every attempt is also DELETED. With a limit (the default) it is kept and not
 #    uploaded. Nothing is restored from Git.
-# 9. One process runs per repository (no lock file), with one PDF worker process at a time.
+# 9. One process runs per repository (no lock file). PDF_WORKERS PDFs are compressed at
+#    the same time, each in its own helper process. A PDF that runs out of memory there is
+#    tried again alone, with all of the memory.
+# 11. A background thread pushes, one commit (at most MAX_BATCH_SIZE files) at a time.
+# 12. 1.1.1.1 and 8.8.8.8 are pinged every minute. Without internet, PDFs are still
+#     compressed and committed; they are pushed when the connection is back.
 # 10. PDF jobs have a memory limit (PDF_MEMORY_LIMIT_MB). PDFs that need more are kept,
 #     not uploaded, and listed at every start (saved in .git/auto-sync-memory.json).
 # Linux only.
@@ -91,6 +96,18 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "273113883+PrajwalKoirala638@users.noreply.github.com",
         "text",
         "Email written into commits; saved in .git/config",
+    ),
+    (
+        "PDF_WORKERS",
+        "auto",
+        "text",
+        "PDFs compressed at the same time (auto = by CPU cores and free memory)",
+    ),
+    (
+        "PING_INTERVAL_SECONDS",
+        "60",
+        "positive",
+        "How often to check for internet",
     ),
     (
         "PDF_MEMORY_LIMIT_MB",
@@ -260,7 +277,8 @@ runtime_state = SimpleNamespace(  # values that change while the script runs
     staging_directory="",  # folder for atomic replacement
     lock_socket=None,  # held while this process runs
     repository=None,  # dulwich repository object
-    memory_failed_mb=None,  # limit in force when a PDF job ran out of memory
+    online=False,  # result of the last internet check
+    thread_error=None,  # problem found by a background thread
     started=0,  # time the main loop began
     last_push=0,  # time of the last push
     last_heartbeat=0,  # time of the last status line
@@ -275,6 +293,23 @@ runtime_state = SimpleNamespace(  # values that change while the script runs
     files_pushed=0,  # files uploaded
     bytes_pushed=0,  # bytes uploaded
 )  # end of the runtime state
+
+
+git_lock = threading.RLock()  # one thread at a time uses the repository and totals
+stopping = threading.Event()  # set when the script is shutting down
+wake_scheduler = threading.Event()  # a PDF job has finished
+wake_pusher = threading.Event()  # there may be something to push
+thread_local = threading.local()  # per PDF job: memory failure and solo mode
+
+
+# Runs the decorated function while holding git_lock, because the Dulwich repository
+# must not be used by two threads at once.
+def with_git_lock(function):
+    def locked(*arguments, **keywords):
+        with git_lock:
+            return function(*arguments, **keywords)
+
+    return locked
 
 
 # Raised for problems that make it unsafe or pointless to continue, such as merge
@@ -313,7 +348,7 @@ def write_log_message(level, message, caller_depth=1):  # print one log line
         milliseconds = int(now * 1000) % 1000  # for ordering fast events
         function_name = sys._getframe(caller_depth).f_code.co_name  # who is logging
         print(
-            f"{timestamp}.{milliseconds:03d} [{level:<7}] [pid {os.getpid()}] {function_name}: {message}",
+            f"{timestamp}.{milliseconds:03d} [{level:<7}] [pid {os.getpid()} {threading.current_thread().name}] {function_name}: {message}",
             flush=True,
         )  # console
 
@@ -395,8 +430,11 @@ def get_memory_budget_megabytes():  # memory one PDF job may use, 0 = no limit
     container = get_free_container_megabytes()
     if container is not None:
         free = min(free, container) if free else container
-        return max(free * 3 // 4, 1)
-    return max(free * 3 // 4, 1) if free else 0
+    elif not free:
+        return 0
+    # parallel jobs share the memory; a job running alone gets all of it
+    share = 1 if getattr(thread_local, "solo", False) else configuration.PDF_WORKERS
+    return max(free * 3 // 4 // share, 1)
 
 
 # Runs inside a PDF helper process. Sets RLIMIT_AS to the address space already in use
@@ -489,6 +527,15 @@ def apply_options():  # load and check all settings
         value = os.environ.get(name, default)  # environment wins
         if value == "auto" and name == "REPOSITORY_DIRECTORY":  # not chosen
             value = os.getcwd()  # use the current folder
+        if name == "PDF_WORKERS":
+            if value == "auto":  # about 1.5 GB of free memory per worker, at most 8
+                free = get_available_memory_megabytes()
+                value = str(max(1, min(len(os.sched_getaffinity(0)), free // 1536, 8)))
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                report_option_error(
+                    f"invalid value '{value}' for {name}: expected auto or 1 or more"
+                )
+            value = int(value)
         if name == "PDF_MEMORY_LIMIT_MB" and not re.fullmatch(r"auto|[0-9]+", value):
             report_option_error(
                 f"invalid value '{value}' for {name}: expected auto or a whole number"
@@ -673,10 +720,12 @@ def fetch_remote(root, url, ssh_settings, merge_reference, tracking_reference):
 
 # Network job: uploads the current commit to the upstream branch. A refusal from the
 # server is raised as an error. On success the tracking reference is updated.
-def push_remote(root, url, ssh_settings, merge_reference, tracking_reference):
+def push_remote(
+    root, url, ssh_settings, merge_reference, tracking_reference, commit_id=None
+):
     with Repo(root) as repository:
         client, path = open_remote(repository, url, ssh_settings)
-        commit_id = repository.head()
+        commit_id = commit_id or repository.head()
         # Dulwich 1.2.22 always writes a SHA-1 pack checksum unless told otherwise
         dulwich.client.DEFAULT_OBJECT_FORMAT = repository.object_format
         write_log_message(
@@ -1040,6 +1089,7 @@ def compress_pdf(source_path, output_path, dots_per_inch, quality):  # whole fil
 def execute_in_worker(
     connection, function, arguments, log_level, memory_megabytes
 ):  # runs inside the worker
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # the main process handles Ctrl+C
     configuration.LOG_LEVEL_NUMBER = log_level  # same level as the main process
     sys.stdout.reconfigure(errors="backslashreplace")  # odd names must not crash
     write_log_message(
@@ -1092,6 +1142,8 @@ def run_in_worker_process(
         args=(sender, function, arguments, configuration.LOG_LEVEL_NUMBER, memory),
         daemon=True,
     )  # define it
+    if stopping.is_set():
+        raise StopSignal()
     worker.start()  # run it
     sender.close()  # this side only receives
     write_log_message(
@@ -1112,9 +1164,11 @@ def run_in_worker_process(
             worker.kill()  # force it to stop
             worker.join()  # collect it
         receiver.close()  # close the pipe
+    if stopping.is_set():  # the job was ended by the shutdown: draw no conclusions
+        raise StopSignal()
     if status == "killed" and function in (inspect_pdf_file, compress_pdf):
         if memory or "out of memory" in str(value):  # remember how much it had
-            runtime_state.memory_failed_mb = memory or get_available_memory_megabytes()
+            thread_local.memory_failed_mb = memory or get_available_memory_megabytes()
     if status != "ok":  # something went wrong
         write_log_message(
             "WARN", f"[{label}] the job did NOT succeed ({status}): {value}"
@@ -1180,28 +1234,8 @@ def wait_before_retry(delay):  # pause between attempts
         "INFO",
         f"Waiting {delay}s before trying again (the wait doubles after each failure, up to {configuration.NETWORK_RETRY_MAX_DELAY_SECONDS}s)",
     )  # announce
-    time.sleep(delay)  # wait
-
-
-# Runs a network job until it succeeds, waiting longer after each failure. With
-# NETWORK_MAX_ATTEMPTS above 0 it gives up after that many tries and returns None.
-def retry_network_function(label, function, *arguments):  # value, or None = gave up
-    attempt, delay = 0, get_first_retry_delay()
-    while True:
-        attempt += 1
-        status, value = run_in_worker_process(
-            label, configuration.GIT_NETWORK_TIMEOUT_SECONDS, function, *arguments
-        )
-        if status == "ok":
-            return value or "ok"
-        write_log_message(
-            "WARN",
-            f"[{label}] attempt {attempt} failed. Common causes: no network, wrong SSH key, unknown host key or wrong remote URL",
-        )
-        if 0 < configuration.NETWORK_MAX_ATTEMPTS <= attempt:
-            return None
-        wait_before_retry(delay)
-        delay = get_next_retry_delay(delay)
+    if stopping.wait(delay):  # wait, but leave at once on shutdown
+        raise StopSignal()
 
 
 # ---------------- Extra logs ----------------
@@ -1403,6 +1437,7 @@ def prepare_atomic_staging_directory():  # folder for safe replacement
 
 
 # Reads one value from the Git configuration and returns "" when it is not set.
+@with_git_lock
 def get_config_value(section, name):  # text from the Git configuration, or ""
     try:
         return runtime_state.repository.get_config_stack().get(section, name).decode()
@@ -1412,6 +1447,7 @@ def get_config_value(section, name):  # text from the Git configuration, or ""
 
 # Works out the checked-out branch, its remote, the remote branch it follows and the
 # URLs. Stops with an explanation if the branch has no upstream.
+@with_git_lock
 def get_upstream_branch():  # current branch and where it is pushed
     references = runtime_state.repository.refs
     head = references.get_symrefs().get(b"HEAD", b"")
@@ -1439,6 +1475,7 @@ def get_upstream_branch():  # current branch and where it is pushed
 
 # Counts the commits that can be reached from include but not from exclude, like git
 # rev-list --count exclude..include.
+@with_git_lock
 def count_commits(include, exclude):  # commits reachable from one but not the other
     walker = runtime_state.repository.get_walker(include=[include], exclude=[exclude])
     return sum(1 for _ in walker)
@@ -1474,12 +1511,10 @@ def convert_remote_to_ssh(remote_name):  # saved in the repository's Git config
             )
 
 
-# At startup, converts the remote to SSH if needed, checks the key path, connects to the
-# server and makes sure both sides use the same hash format.
+# At startup, converts the remote to SSH if needed and checks the URL and key path. It
+# does not use the network; the connection is tested before the first push.
 def verify_remote_access():  # test the login early
-    write_log_message(
-        "DEBUG", "Testing that the remote can be reached and that you can log in"
-    )
+    write_log_message("DEBUG", "Checking the remote settings")
     remote = get_upstream_branch().remote
     convert_remote_to_ssh(remote)  # HTTPS becomes SSH
     upstream = get_upstream_branch()
@@ -1494,20 +1529,6 @@ def verify_remote_access():  # test the login early
         os.path.expanduser(configuration.SSH_KEY_PATH)
     ):
         raise FatalError(f"SSH_KEY_PATH '{configuration.SSH_KEY_PATH}' does not exist.")
-    result = retry_network_function(
-        "list remote",
-        list_remote,
-        runtime_state.repository.path,
-        upstream.url,
-        get_ssh_settings(),
-    )
-    if not result:
-        raise FatalError(f"Cannot reach remote '{remote}'.")
-    if result == "mismatch":
-        raise FatalError(
-            "The local and remote repositories use different hash formats "
-            "(SHA-1 and SHA-256). Use a remote with the same format."
-        )
 
 
 # Stops the script when the disk of the repository or of the temporary folder has less
@@ -1576,6 +1597,7 @@ STAGED_ANY = STAGED_PRESENT | STAGED_DELETED
 
 # Asks Dulwich for the repository status and returns the paths whose state matches the
 # flags (changed, deleted or staged). Folders are left out.
+@with_git_lock
 def get_paths_with_status(flags):  # paths matching the flags
     result = porcelain.status(runtime_state.repository.path, untracked_files="all")
     found = {}
@@ -1595,16 +1617,19 @@ def get_paths_with_status(flags):  # paths matching the flags
 
 
 # True when the path is in the Git index.
+@with_git_lock
 def is_tracked(path):  # does Git know the file?
     return os.fsencode(path) in runtime_state.repository.open_index()
 
 
 # Number of files, including deletions, waiting for the next commit.
+@with_git_lock
 def count_staged_files():  # files waiting for a commit
     return len(get_paths_with_status(STAGED_ANY))  # count them
 
 
 # Total size on disk of the staged files. Deleted files add nothing.
+@with_git_lock
 def count_staged_bytes():  # size of staged files
     signatures = map(
         get_file_signature, get_paths_with_status(STAGED_PRESENT)
@@ -1613,6 +1638,7 @@ def count_staged_bytes():  # size of staged files
 
 
 # Stages the given paths, like git add, including deletions. A failure stops the script.
+@with_git_lock
 def stage_paths(paths, failure_message):  # like "git add", including deletions
     try:
         runtime_state.repository.get_worktree().stage(paths)
@@ -1626,6 +1652,7 @@ def stage_paths(paths, failure_message):  # like "git add", including deletions
 
 # Adds a rule to .git/info/exclude, which ignores files on this computer only and leaves
 # .gitignore alone.
+@with_git_lock
 def add_local_ignore_rule(rule):  # ignore without editing .gitignore
     exclude_path = os.path.join(runtime_state.repository.commondir(), "info", "exclude")
     os.makedirs(os.path.dirname(exclude_path), exist_ok=True)  # make its folder
@@ -1711,12 +1738,14 @@ def is_pdf_finished_downloading(path):  # complete and unused?
 
 # Returns up to limit new or changed PDFs that are ready, smallest first. Files skipped
 # earlier stay skipped until they change.
-def list_pdfs_to_compress(limit):  # ready PDFs, smallest first
+def list_pdfs_to_compress(limit, exclude=()):  # ready PDFs, smallest first
     candidates = []  # possible files
     current_time = get_current_time()  # now
     for path in filter(
         is_pdf, get_paths_with_status(WORKTREE_CHANGED)
     ):  # new or changed PDFs
+        if path in exclude:  # a worker has it
+            continue
         signature = get_file_signature(path)  # time and size
         if signature is None:  # gone
             continue  # skip
@@ -1904,7 +1933,8 @@ def handle_invalid_pdf(path, signature, verdict):  # delete or skip a bad PDF
         remove_file(path)  # delete
     except OSError as error:  # failure
         raise FatalError(f"Failed to delete '{path}': {error}.")  # stop
-    runtime_state.deleted += 1  # count it
+    with git_lock:
+        runtime_state.deleted += 1  # count it
     write_log_message(
         "WARN", f"DELETED damaged PDF '{path}' from disk (DELETE_INVALID_PDFS=1)"
     )  # report
@@ -2145,8 +2175,9 @@ def test_compressor():  # prove the library works before deleting
         "DEBUG",
         "A PDF failed to compress several times. Testing the compressor on a blank PDF before blaming the file",
     )
-    source_path = os.path.join(runtime_state.work_directory, "selftest.pdf")
-    with pymupdf.open() as document:  # new document
+    folder = tempfile.mkdtemp(dir=runtime_state.work_directory)
+    source_path = os.path.join(folder, "selftest.pdf")
+    with git_lock, pymupdf.open() as document:  # PyMuPDF is not thread safe
         document.new_page()  # one blank page
         document.save(source_path)  # write it
     status, _ = run_in_worker_process(
@@ -2167,8 +2198,9 @@ def test_compressor():  # prove the library works before deleting
 # compressed, kept as it is, skipped or deleted. A failed compression never deletes a
 # file while a memory limit is active.
 def compress_and_stage_pdf(path, position):  # process one PDF
-    input_path = os.path.join(runtime_state.work_directory, "input.pdf")  # private copy
-    output_path = os.path.join(runtime_state.work_directory, "output.pdf")  # result
+    job_directory = tempfile.mkdtemp(dir=runtime_state.work_directory)
+    input_path = os.path.join(job_directory, "input.pdf")  # private copy
+    output_path = os.path.join(job_directory, "output.pdf")  # result
     signature = get_file_signature(path)  # state before work
     original_size = signature[1]  # size before
     write_log_message(
@@ -2192,7 +2224,8 @@ def compress_and_stage_pdf(path, position):  # process one PDF
                 return  # changed meanwhile; look again later
             if original_size > configuration.GITHUB_MAX_FILE_BYTES:
                 exclude_oversized_file(path)
-                runtime_state.oversized += 1
+                with git_lock:
+                    runtime_state.oversized += 1
                 runtime_state.skipped_pdfs[path] = signature
                 return
             if source.get("blank"):  # probably a broken download: keep, do not upload
@@ -2203,9 +2236,12 @@ def compress_and_stage_pdf(path, position):  # process one PDF
                     "It is kept on disk; download it again",
                 )
                 return
-            runtime_state.kept += 1
-            runtime_state.bytes_before += original_size
-            runtime_state.bytes_after += original_size
+            with git_lock:
+                runtime_state.kept += 1
+            with git_lock:
+                runtime_state.bytes_before += original_size
+            with git_lock:
+                runtime_state.bytes_after += original_size
             write_log_message("INFO", f"KEPT ORIGINAL '{path}': uploading it unchanged")
             stage_paths([path], f"Failed to stage '{path}'.")
             return
@@ -2270,7 +2306,8 @@ def compress_and_stage_pdf(path, position):  # process one PDF
             )
         elif replace_original_atomically(output_path, path, signature):
             final_size = compressed[1]  # new size
-            runtime_state.compressed += 1  # count it
+            with git_lock:
+                runtime_state.compressed += 1  # count it
             write_log_message(
                 "INFO",
                 f"COMPRESSED '{path}': {format_bytes(original_size)} -> {format_bytes(final_size)}, saved {format_bytes(original_size - final_size)} ({(original_size - final_size) * 100 // original_size}%)",
@@ -2280,12 +2317,17 @@ def compress_and_stage_pdf(path, position):  # process one PDF
     finally:
         remove_file(input_path)  # clean up
         remove_file(output_path)  # clean up
-    runtime_state.kept += final_size == original_size  # count unchanged files
-    runtime_state.bytes_before += original_size  # totals
-    runtime_state.bytes_after += final_size
+        shutil.rmtree(job_directory, ignore_errors=True)
+    with git_lock:
+        runtime_state.kept += final_size == original_size  # count unchanged files
+    with git_lock:
+        runtime_state.bytes_before += original_size  # totals
+    with git_lock:
+        runtime_state.bytes_after += final_size
     if final_size > configuration.GITHUB_MAX_FILE_BYTES:  # too large to upload
         exclude_oversized_file(path)  # ignore it
-        runtime_state.oversized += 1  # count it
+        with git_lock:
+            runtime_state.oversized += 1  # count it
         runtime_state.skipped_pdfs[path] = get_file_signature(path)  # leave it
         return
     stage_paths([path], f"Failed to stage '{path}'.")  # mark as processed
@@ -2336,15 +2378,16 @@ def describe_memory_need(path, entry):
 
 # After one PDF has been processed, adds it to the list if it was skipped for lack of
 # memory, or removes it once it succeeds.
+@with_git_lock
 def update_memory_list(path):  # after one PDF was processed
     entries = load_memory_list()
     signature = get_file_signature(path)
     if (
-        runtime_state.memory_failed_mb is not None
+        thread_local.memory_failed_mb is not None
         and path in runtime_state.skipped_pdfs
         and signature
     ):
-        tried = runtime_state.memory_failed_mb
+        tried = thread_local.memory_failed_mb
         tried = max(tried, entries.get(path, {}).get("tried_mb", 0))
         entries[path] = {"tried_mb": tried, "bytes": signature[1]}
         write_log_message(
@@ -2380,7 +2423,6 @@ def log_memory_list():  # shown at every start
     write_log_message("INFO", "===== END OF LIST =====")
 
 
-# Processes ready PDFs one at a time until the batch is full by file count or size.
 # Runs in one helper process. Draws every page of every PDF in the repository and logs
 # the files that have pages with nothing visible on them. It only reports: no file is
 # changed, deleted or held back by this scan. Blank pages can be intentional.
@@ -2423,30 +2465,6 @@ def scan_for_blank_pages(root):
     )
 
 
-def compress_pending_pdfs():  # compress until the batch is full
-    room = configuration.MAX_BATCH_SIZE - count_staged_files()  # places left
-    if room <= 0:  # batch full
-        return
-    pending_paths = list_pdfs_to_compress(room)  # ready files
-    if not pending_paths:
-        return
-    write_log_message(
-        "INFO", f"{len(pending_paths)} PDF(s) are ready; processing them one at a time"
-    )
-    verify_free_disk_space()  # check before heavy work
-    for index, path in enumerate(pending_paths, 1):  # one by one
-        if count_staged_bytes() >= configuration.MAX_BATCH_BYTES:  # size limit
-            write_log_message(
-                "INFO",
-                "The batch reached its size limit; remaining PDFs wait for the next batch",
-            )
-            break
-        if os.path.isfile(path) and is_pdf_finished_downloading(path):  # check again
-            runtime_state.memory_failed_mb = None
-            compress_and_stage_pdf(path, f"[{index}/{len(pending_paths)}]")
-            update_memory_list(path)
-
-
 # ---------------- Commit and push ----------------
 
 
@@ -2480,8 +2498,9 @@ def is_batch_ready(files, size, age):  # has a push limit been reached?
 
 
 # Stages the other changes that fit in the current batch.
+@with_git_lock
 def stage_other_changed_files():  # stage everything else
-    room = configuration.MAX_BATCH_SIZE - count_staged_files()  # places left
+    room = configuration.MAX_BATCH_SIZE - count_staged_files() - len(jobs)
     if room <= 0:  # batch full
         return  # nothing to do
     paths = list_other_changed_files(
@@ -2540,6 +2559,7 @@ def get_identity():  # "Name <email>" from the Git configuration
 
 
 # Commits everything staged, with a message giving the file count and the UTC time.
+@with_git_lock
 def commit_staged_batch():  # record the batch
     paths = get_paths_with_status(STAGED_ANY)  # staged files
     timestamp = time.strftime(
@@ -2648,6 +2668,7 @@ def update_working_files(old_id, new_id):  # like a checkout that never loses ed
 
 # Replays unpushed local commits, oldest first, on top of new remote commits. Local
 # merge commits are not supported.
+@with_git_lock
 def rebase_onto_upstream():  # replay local commits on the remote ones
     repository = runtime_state.repository
     upstream = get_upstream_branch()
@@ -2681,84 +2702,256 @@ def rebase_onto_upstream():  # replay local commits on the remote ones
     )
 
 
-# One synchronisation attempt: fetch, rebase if needed, push. Returns False if a network
-# job fails.
-def pull_and_push_once():  # one synchronisation attempt
-    upstream = get_upstream_branch()
+# ---------------- Internet check ----------------
+
+PING_HOSTS = ("1.1.1.1", "8.8.8.8")
+
+
+# Sends one ICMP echo request without the external ping program. If that gives no reply
+# (not permitted, or ICMP is filtered), a TCP connection to port 53 is tried.
+def ping_host(host):
+    try:
+        with socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP
+        ) as ping_socket:
+            ping_socket.settimeout(5)
+            ping_socket.connect((host, 0))
+            # type 8 = echo request; the kernel fills in the id and checksum
+            ping_socket.send(b"\x08\x00\x00\x00\x00\x00\x00\x01ping")
+            if ping_socket.recv(1024)[:1] == b"\x00":  # 0 = echo reply
+                return True
+    except OSError:
+        pass
+    try:
+        with socket.create_connection((host, 53), timeout=5):
+            return True
+    except OSError:
+        return False
+
+
+# Online means at least one of the two hosts answers.
+def check_internet():
+    online = any([ping_host(host) for host in PING_HOSTS])
+    changed = online != runtime_state.online
+    runtime_state.online = online
     write_log_message(
-        "INFO",
-        f"Syncing branch '{upstream.branch}' with '{upstream.name}': fetch, rebase if needed, push",
+        ("INFO" if online else "WARN") if changed else "DEBUG",
+        (
+            "Internet is UP"
+            if online
+            else "Internet is DOWN: compressing only, not pushing"
+        ),
     )
+    if online:
+        wake_pusher.set()
+
+
+def watch_internet():  # background thread
+    while not stopping.wait(configuration.PING_INTERVAL_SECONDS):
+        check_internet()
+
+
+# ---------------- Background push ----------------
+
+
+# Returns the oldest commit that is not on the remote, with the files it changes, or
+# None when everything is pushed.
+@with_git_lock
+def get_oldest_unpushed_commit():
+    repository = runtime_state.repository
+    walker = repository.get_walker(
+        include=[repository.head()],
+        exclude=[repository.refs[get_upstream_branch().tracking]],
+        order="topo",
+        reverse=True,
+    )
+    entry = next(iter(walker), None)
+    if entry is None:
+        return None
+    commit_id = entry.commit.get_id(repository.object_format)
+    old = get_tree_files(entry.commit.parents[0])
+    new = get_tree_files(commit_id)
+    return commit_id, [p for p in old.keys() | new.keys() if old.get(p) != new.get(p)]
+
+
+# Fetches, rebases if needed and pushes only the oldest unpushed commit. Returns False
+# if a network job fails.
+def push_oldest_commit():
     root = runtime_state.repository.path
-    for label, function, url in (
-        ("fetch", fetch_remote, upstream.url),
-        ("push", push_remote, upstream.push_url or upstream.url),
-    ):
-        if label == "push":
-            rebase_onto_upstream()
-        status, _ = run_in_worker_process(
-            label,
-            configuration.GIT_NETWORK_TIMEOUT_SECONDS,
-            function,
-            root,
-            url,
-            get_ssh_settings(),
-            upstream.merge,
-            upstream.tracking,
+    upstream = get_upstream_branch()
+    timeout = configuration.GIT_NETWORK_TIMEOUT_SECONDS
+    if not getattr(thread_local, "remote_tested", False):
+        status, value = run_in_worker_process(
+            "list remote", timeout, list_remote, root, upstream.url, get_ssh_settings()
         )
         if status != "ok":
             return False
+        if value == "mismatch":
+            raise FatalError(
+                "The local and remote repositories use different hash formats "
+                "(SHA-1 and SHA-256). Use a remote with the same format."
+            )
+        thread_local.remote_tested = True
+    status, _ = run_in_worker_process(
+        "fetch",
+        timeout,
+        fetch_remote,
+        root,
+        upstream.url,
+        get_ssh_settings(),
+        upstream.merge,
+        upstream.tracking,
+    )
+    if status != "ok":
+        return False
+    rebase_onto_upstream()
+    oldest = get_oldest_unpushed_commit()
+    if oldest is None:
+        return True
+    commit_id, changed = oldest
+    signatures = [get_file_signature(os.fsdecode(path)) for path in changed]
+    size = sum(signature[1] for signature in signatures if signature)
+    short = commit_id.decode()[:7]
+    write_log_message(
+        "INFO",
+        f"===== PUSH STARTING: commit {short}, {len(changed)} file(s), {format_bytes(size)} =====",
+    )
+    started = get_current_time()
+    status, _ = run_in_worker_process(
+        "push",
+        timeout,
+        push_remote,
+        root,
+        upstream.push_url or upstream.url,
+        get_ssh_settings(),
+        upstream.merge,
+        upstream.tracking,
+        commit_id,
+    )
+    if status != "ok":
+        return False
+    with git_lock:
+        runtime_state.pushes += 1
+        runtime_state.files_pushed += len(changed)
+        runtime_state.bytes_pushed += size
+    write_log_message(
+        "SUCCESS",
+        f"===== PUSH COMPLETE: commit {short} is on the remote; took {get_current_time() - started}s =====",
+    )
     return True
 
 
-# Repeats pull_and_push_once with growing waits until it succeeds or the attempt limit
-# is reached.
-def synchronize_with_remote():  # repeat until it works
-    attempt, delay = 0, get_first_retry_delay()  # counters
-    while True:  # loop until return
-        attempt += 1  # count
-        if pull_and_push_once():  # success
-            return  # done
+# Background thread: while online, pushes queued commits, oldest first. After a failure
+# it waits longer each time; compression is not affected.
+def push_in_background():
+    delay, failures = get_first_retry_delay(), 0
+    while not stopping.is_set():
+        wake_pusher.clear()
+        if not runtime_state.online or get_oldest_unpushed_commit() is None:
+            wake_pusher.wait(configuration.CHECK_INTERVAL_SECONDS)
+            continue
+        if push_oldest_commit():
+            delay, failures = get_first_retry_delay(), 0
+            continue
+        failures += 1
         write_log_message(
             "WARN",
-            f"Sync attempt {attempt} failed (see the warning above); the commit stays safe on this computer",
-        )  # report
-        if 0 < configuration.NETWORK_MAX_ATTEMPTS <= attempt:  # limit reached
-            raise FatalError(
-                f"Pull/push still failing after {attempt} attempts."
-            )  # stop
-        wait_before_retry(delay)  # pause
-        delay = get_next_retry_delay(delay)  # longer next time
+            f"Push attempt {failures} failed; the commit stays safe on this computer",
+        )
+        if 0 < configuration.NETWORK_MAX_ATTEMPTS <= failures:
+            raise FatalError(f"Pull/push still failing after {failures} attempts.")
+        wait_before_retry(delay)
+        delay = get_next_retry_delay(delay)
 
 
-# Stages remaining changes, commits them, synchronises with the remote and updates the
-# statistics.
-def push_batch():  # commit and upload
-    stage_other_changed_files()  # fill remaining room
-    file_count = count_staged_files()  # files to commit
-    if file_count == 0:  # nothing
+# ---------------- Parallel compression ----------------
+
+jobs = {}  # path -> thread of every PDF being processed
+waiting = collections.deque()  # ready PDFs not started yet
+solo_paths = set()  # PDFs that must be processed alone, with all the memory
+background_threads = []
+
+
+# Runs a background thread body and hands any problem to the main thread.
+def run_guarded(function, *arguments):
+    try:
+        function(*arguments)
+    except StopSignal:
+        pass  # shutting down
+    except BaseException as error:
         write_log_message(
-            "INFO", "Nothing to commit; restarting the push timer"
-        )  # report
-        runtime_state.last_push = get_current_time()  # restart the timer
-        return  # done
-    batch_bytes = count_staged_bytes()  # batch size
-    started = get_current_time()  # start time
-    write_log_message(
-        "INFO",
-        f"===== PUSH STARTING: {file_count} file(s), {format_bytes(batch_bytes)} =====",
-    )  # announce
-    commit_staged_batch()  # commit once
-    synchronize_with_remote()  # upload with retries
-    runtime_state.pushes += 1  # count the push
-    runtime_state.files_pushed += file_count  # add files
-    runtime_state.bytes_pushed += batch_bytes  # add bytes
-    runtime_state.last_push = get_current_time()  # restart the timer
-    write_log_message(
-        "SUCCESS",
-        f"===== PUSH COMPLETE: {file_count} file(s) are now on the remote; took {runtime_state.last_push - started}s =====",
-    )  # report
-    log_statistics()  # totals
+            "WARN", f"Background thread failed:\n{traceback.format_exc()}"
+        )
+        runtime_state.thread_error = error
+    finally:
+        wake_scheduler.set()
+
+
+def start_thread(name, function, *arguments):
+    thread = threading.Thread(
+        target=run_guarded, args=(function, *arguments), name=name, daemon=True
+    )
+    thread.start()
+    return thread
+
+
+# One PDF job. A memory failure among parallel jobs queues the PDF to run alone.
+def process_pdf(path, solo):
+    thread_local.solo = solo
+    thread_local.memory_failed_mb = None
+    compress_and_stage_pdf(path, f"[{threading.current_thread().name}]")
+    failed = thread_local.memory_failed_mb is not None
+    if failed and path in runtime_state.skipped_pdfs and not solo:
+        if (
+            configuration.PDF_WORKERS > 1
+            and configuration.PDF_MEMORY_LIMIT_MB == "auto"
+        ):
+            write_log_message("INFO", f"'{path}' will be tried again on its own")
+            del runtime_state.skipped_pdfs[path]
+            solo_paths.add(path)
+            return
+    solo_paths.discard(path)
+    update_memory_list(path)
+
+
+# Starts PDF jobs while there is a free worker and room in the batch. Never waits.
+def start_pdf_jobs():
+    for path, thread in list(jobs.items()):
+        if not thread.is_alive():
+            del jobs[path]
+    if any(thread.name.startswith("solo") for thread in jobs.values()):
+        return
+    room = configuration.MAX_BATCH_SIZE - count_staged_files() - len(jobs)
+    if room <= 0 or count_staged_bytes() >= configuration.MAX_BATCH_BYTES:
+        return
+    if not waiting:
+        waiting.extend(list_pdfs_to_compress(room, exclude=set(jobs)))
+        if waiting:
+            write_log_message("INFO", f"{len(waiting)} PDF(s) are ready")
+    while waiting and room > 0 and len(jobs) < configuration.PDF_WORKERS:
+        path = waiting[0]
+        solo = path in solo_paths
+        if solo and jobs:
+            return  # let the running jobs finish first
+        waiting.popleft()
+        if not os.path.isfile(path) or not is_pdf_finished_downloading(path):
+            continue
+        verify_free_disk_space()
+        name = f"{'solo' if solo else 'pdf'}-{len(jobs) + 1}"
+        jobs[path] = start_thread(name, process_pdf, path, solo)
+        room -= 1
+        if solo:
+            return
+
+
+# Ends helper processes and threads, and makes sure none is writing the Git index.
+def stop_background_work():
+    stopping.set()
+    wake_pusher.set()
+    for process in multiprocessing.active_children():
+        process.terminate()
+    for thread in [*jobs.values(), *background_threads]:
+        thread.join(10)
 
 
 # ---------------- Main ----------------
@@ -2795,33 +2988,39 @@ def run_synchronization():  # startup and main loop
             scan_for_blank_pages,
             os.getcwd(),
         )
-    head = runtime_state.repository.head()
-    tracking = runtime_state.repository.refs[get_upstream_branch().tracking]
-    if count_commits(head, tracking) > 0:  # left unpushed by an earlier run
-        synchronize_with_remote()  # push them
+    check_internet()
     write_log_message(
-        "INFO", "Startup checks passed; now watching for changes (stop with Ctrl+C)"
+        "INFO",
+        f"Startup checks passed; {configuration.PDF_WORKERS} compression worker(s) (stop with Ctrl+C)",
     )
     runtime_state.started = runtime_state.last_push = runtime_state.last_heartbeat = (
         get_current_time()
-    )  # start timers
+    )  # start timers; last_push is when the last batch was committed
+    background_threads.append(start_thread("ping", watch_internet))
+    background_threads.append(start_thread("push", push_in_background))
     while True:  # until stopped
+        wake_scheduler.clear()
+        if runtime_state.thread_error:
+            raise FatalError(
+                f"A background thread failed: {runtime_state.thread_error}"
+            )
         runtime_state.cycle += 1  # count the pass
-        write_log_message(
-            "DEBUG",
-            f"----- Cycle {runtime_state.cycle}: looking for ready PDFs, then other changes, then checking the push limits -----",
-        )
-        compress_pending_pdfs()  # step 1: PDFs
+        start_pdf_jobs()  # step 1: PDFs, several at once
         stage_other_changed_files()  # step 2: other files
         figures = get_batch_figures()  # step 3: figures
         if is_batch_ready(*figures):  # step 4: limit reached
-            push_batch()  # commit and push
+            commit_batch()  # commit now; the push thread uploads it
         log_heartbeat_if_due(*figures)  # status line
-        write_log_message(
-            "DEBUG",
-            f"Cycle {runtime_state.cycle} done; next check in {configuration.CHECK_INTERVAL_SECONDS}s",
-        )
-        time.sleep(configuration.CHECK_INTERVAL_SECONDS)  # pause
+        wake_scheduler.wait(configuration.CHECK_INTERVAL_SECONDS)
+
+
+# Commits the staged batch on this computer and wakes the push thread.
+@with_git_lock
+def commit_batch():
+    if count_staged_files():
+        commit_staged_batch()
+        wake_pusher.set()
+    runtime_state.last_push = get_current_time()  # restart the batch timer
 
 
 # Logs the exit code and final totals and removes the temporary folder, however the
@@ -2833,6 +3032,7 @@ def clean_up(exit_code):  # runs however the script ends
         "INFO",
         f"Shutting down with exit code {exit_code} (0 or 130 = normal stop, anything else = error). Temporary files are removed",
     )  # report
+    stop_background_work()
     if runtime_state.started:  # the loop ran
         log_statistics()  # final totals
     shutil.rmtree(runtime_state.work_directory, ignore_errors=True)  # delete it
