@@ -13,7 +13,7 @@
 #    its words, pictures, links, comments, form fields, bookmarks and attachments still
 #    match. Otherwise the original is uploaded. Slight blurring is not detected.
 # 8. A PDF that cannot be opened or has an unreadable page is DELETED (also when Git
-#    tracks it), unless DELETE_INVALID_PDFS=0. A PDF that only causes library warnings
+#    tracks it), unless DELETE_INVALID_PDFS=false. A PDF that only causes library warnings
 #    but can be read is kept and uploaded unchanged. With no memory limit, a PDF that gives a bad compressed
 #    copy on every attempt is also DELETED. With a limit (the default) it is kept and not
 #    uploaded. Nothing is restored from Git.
@@ -37,7 +37,7 @@
 #   SSH_KEY_PATH        private key file, or a folder of keys (default ~/.ssh)
 #   SSH_KEY_PASSPHRASE  passphrase of the private key (never printed)
 #   SSH_USERNAME        user name when the remote URL has none (default git)
-#   SSH_USE_AGENT       1 = try the keys in ssh-agent first
+#   SSH_USE_AGENT       true = try the keys in ssh-agent first
 # The host name and port come from the remote URL; host keys from ~/.ssh/known_hosts.
 # Only SSH is used: an http(s) remote URL is rewritten to SSH and saved.
 # Git hooks, commit signing, Git LFS and submodules are not supported.
@@ -84,7 +84,12 @@ except ImportError as import_error:  # one of them is missing
 # ---------------- Options (environment variable > default) ----------------
 
 OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
-    ("CHECK_BLANK_PAGES_AT_START", "1", "boolean", "1 = list PDFs with empty pages"),
+    (
+        "CHECK_BLANK_PAGES_AT_START",
+        "true",
+        "boolean",
+        "true = list PDFs with empty pages",
+    ),
     (
         "GIT_USER_NAME",
         "Prajwal Koirala",
@@ -225,9 +230,9 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
     ),  # settle time
     (
         "DELETE_INVALID_PDFS",
-        "1",
+        "true",
         "boolean",
-        "1 = delete damaged PDFs",
+        "true = delete damaged PDFs",
     ),  # deletion switch
     (
         "LOG_LEVEL_NUMBER",
@@ -247,7 +252,7 @@ OPTION_DEFINITIONS = (  # each entry: name, default, kind, meaning
         "text",
         "SSH user when the remote URL has none",
     ),  # user name
-    ("SSH_USE_AGENT", "1", "boolean", "1 = try ssh-agent first"),  # agent switch
+    ("SSH_USE_AGENT", "true", "boolean", "true = try ssh-agent first"),  # agent switch
     (
         "EXTRA_LOG_FILES",
         "",
@@ -553,11 +558,11 @@ def apply_options():  # load and check all settings
                     f"invalid value '{value}' for {name}: out of range"
                 )  # stop
         elif kind == "boolean":  # on or off
-            if value not in ("0", "1"):  # anything else
+            if value.lower() not in ("true", "false"):  # anything else
                 report_option_error(
-                    f"invalid value '{value}' for {name}: expected 0 or 1"
+                    f"invalid value '{value}' for {name}: expected true or false"
                 )  # stop
-            value = int(value)  # convert to a number
+            value = value.lower() == "true"  # convert to True or False
         if name == "PDF_IMAGE_QUALITY" and value > 100:  # JPEG quality ends at 100
             report_option_error(
                 f"invalid value '{value}' for {name}: out of range"
@@ -573,6 +578,8 @@ def log_all_options():  # show every setting
     )  # heading
     for name, default, _, description in OPTION_DEFINITIONS:  # every option
         value = getattr(configuration, name)  # value in use
+        if isinstance(value, bool):
+            value = str(value).lower()  # shown as true or false
         write_log_message(
             "INFO",
             f"OPTION {name}='{value}' [default '{default}'{"; from environment" if name in os.environ else ""}] {description}",
@@ -1419,21 +1426,21 @@ def enter_repository_root():  # open the repository
         pass
 
 
-# Creates the folder inside .git where compressed copies are staged before they replace
-# originals, and removes leftovers from an earlier run.
-def prepare_atomic_staging_directory():  # folder for safe replacement
-    runtime_state.staging_directory = os.path.join(
-        runtime_state.repository.controldir(), "auto-sync-tmp"
-    )  # inside .git
-    os.makedirs(runtime_state.staging_directory, exist_ok=True)  # create it
-    for leftover in glob.glob(
-        os.path.join(glob.escape(runtime_state.staging_directory), "replace.*")
-    ):  # old files
-        remove_file(leftover)  # delete them
-    write_log_message(
-        "INFO",
-        f"Folder used to swap in compressed PDFs safely in one step: {runtime_state.staging_directory}",
-    )  # announce
+# Creates .git/auto-sync-tmp, the only place for temporary files: working copies,
+# compressed copies and files waiting to replace originals. Whatever an earlier run left
+# there (crash, power cut, kill) is deleted first. This is safe because only one copy of
+# the script runs per repository. It is on disk, not in a RAM-backed /tmp.
+def prepare_temporary_directory():
+    folder = os.path.join(runtime_state.repository.controldir(), "auto-sync-tmp")
+    if os.path.lexists(folder):
+        write_log_message(
+            "INFO", f"Removing temporary files of an earlier run: {folder}"
+        )
+        shutil.rmtree(folder)
+    os.makedirs(folder)
+    remove_file(get_memory_list_path() + ".new")  # half-written list, if any
+    runtime_state.work_directory = runtime_state.staging_directory = folder
+    write_log_message("INFO", f"Temporary files are kept in {folder}")
 
 
 # Reads one value from the Git configuration and returns "" when it is not set.
@@ -1906,7 +1913,7 @@ def validate_source_pdf(path, label):  # check and log a PDF
 
 
 # Deals with a PDF that failed a check. Unchecked files are kept and skipped. Damaged
-# files are deleted when DELETE_INVALID_PDFS is 1, unless they are links, changed or in
+# files are deleted when DELETE_INVALID_PDFS is true, unless they are links, changed or in
 # use.
 def handle_invalid_pdf(path, signature, verdict):  # delete or skip a bad PDF
     if verdict == 2:  # could not be checked, for example too little memory
@@ -1936,7 +1943,7 @@ def handle_invalid_pdf(path, signature, verdict):  # delete or skip a bad PDF
     with git_lock:
         runtime_state.deleted += 1  # count it
     write_log_message(
-        "WARN", f"DELETED damaged PDF '{path}' from disk (DELETE_INVALID_PDFS=1)"
+        "WARN", f"DELETED damaged PDF '{path}' from disk (DELETE_INVALID_PDFS=true)"
     )  # report
 
 
@@ -2114,6 +2121,15 @@ def compress_with_retries(source_path, output_path, source, label):  # 0, 1, 2 o
     return 2 if stopped else 1  # only clearly bad copies count against the file
 
 
+# Waits until a file or folder is really written to the disk.
+def flush_to_disk(path):
+    handle = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
 # Copies the compressed file next to the repository data, verifies the copy byte by
 # byte, confirms the original is unchanged and then renames the copy over it. On the
 # same filesystem the rename is a single step, so a crash leaves either the old or the
@@ -2156,7 +2172,9 @@ def replace_original_atomically(
         write_log_message(
             "DEBUG", f"Replacing {target_path} with the checked, smaller copy"
         )
+        flush_to_disk(staging_path)  # the data must be on disk before the rename
         shutil.move(staging_path, target_path)  # rename over the original
+        flush_to_disk(os.path.dirname(target_path) or ".")  # and so must the rename
         return True  # replaced
     except OSError as error:  # file system failure
         write_log_message(
@@ -2175,7 +2193,11 @@ def test_compressor():  # prove the library works before deleting
         "DEBUG",
         "A PDF failed to compress several times. Testing the compressor on a blank PDF before blaming the file",
     )
-    folder = tempfile.mkdtemp(dir=runtime_state.work_directory)
+    with tempfile.TemporaryDirectory(dir=runtime_state.work_directory) as folder:
+        compress_blank_pdf(folder)
+
+
+def compress_blank_pdf(folder):
     source_path = os.path.join(folder, "selftest.pdf")
     with git_lock, pymupdf.open() as document:  # PyMuPDF is not thread safe
         document.new_page()  # one blank page
@@ -2198,7 +2220,11 @@ def test_compressor():  # prove the library works before deleting
 # compressed, kept as it is, skipped or deleted. A failed compression never deletes a
 # file while a memory limit is active.
 def compress_and_stage_pdf(path, position):  # process one PDF
-    job_directory = tempfile.mkdtemp(dir=runtime_state.work_directory)
+    with tempfile.TemporaryDirectory(dir=runtime_state.work_directory) as folder:
+        process_pdf_in_folder(path, position, folder)  # the folder is then removed
+
+
+def process_pdf_in_folder(path, position, job_directory):
     input_path = os.path.join(job_directory, "input.pdf")  # private copy
     output_path = os.path.join(job_directory, "output.pdf")  # result
     signature = get_file_signature(path)  # state before work
@@ -2218,6 +2244,14 @@ def compress_and_stage_pdf(path, position):  # process one PDF
             f"Making a private copy of '{path}' to work on; the original is not touched yet",
         )
         shutil.copyfile(path, input_path)  # never read the live file
+        if (
+            not filecmp.cmp(path, input_path, shallow=False)
+            or get_file_signature(path) != signature
+        ):
+            write_log_message(
+                "WARN", f"'{path}' changed while being copied; it will be handled later"
+            )
+            return
         source = validate_source_pdf(input_path, path)  # full check
         if source["verdict"] == 3:  # keep the exact original: no compression
             if get_file_signature(path) != signature:
@@ -2315,9 +2349,8 @@ def compress_and_stage_pdf(path, position):  # process one PDF
         else:  # replacement failed; try again later
             return
     finally:
-        remove_file(input_path)  # clean up
-        remove_file(output_path)  # clean up
-        shutil.rmtree(job_directory, ignore_errors=True)
+        remove_file(input_path)  # free the space as soon as possible
+        remove_file(output_path)
     with git_lock:
         runtime_state.kept += final_size == original_size  # count unchanged files
     with git_lock:
@@ -2968,11 +3001,8 @@ def run_synchronization():  # startup and main loop
     acquire_single_instance_lock()  # one copy only
     enter_repository_root()  # open the repository
     ensure_identity()  # fail or ask now, not at the first commit
-    prepare_atomic_staging_directory()  # replacement folder
+    prepare_temporary_directory()  # also removes old leftovers
     verify_remote_access()  # test the login
-    runtime_state.work_directory = tempfile.mkdtemp(
-        prefix="auto-sync.", dir=os.environ.get("TMPDIR") or "/tmp"
-    )  # scratch
     start_following_extra_logs()  # other logs
     log_all_options()  # show settings
     log_environment_report()  # show details
