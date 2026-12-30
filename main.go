@@ -18,6 +18,8 @@ const ( // fixed settings
 	searchAddressTemplate   = "https://yamaha.search.zetacx.net/api/search/assets?limit=%d&offset=%d&orderBy=2&nl=0&c=productsCategoryGroupName%%2CproductsCategoryName%%2CrepresentProduct&downloadType=%s&lang=en&publicationId=152&customerType=C" // search endpoint
 	downloadAddressTemplate = "https://data.yamaha.com/download/files/%s/"                                                                                                                                                                            // download endpoint
 	outputFolder            = "PDFs"                                                                                                                                                                                                                  // output folder
+	siteAddress             = "https://usa.yamaha.com"                                                                                                                                                                                                // base for relative links (assumed)
+	maximumAttempts         = 3                                                                                                                                                                                                                       // tries per request
 	pageSize                = 100                                                                                                                                                                                                                     // assets requested per page
 ) // end of constants
 
@@ -35,23 +37,31 @@ func main() { // program entry point
 		os.Exit(1)                                                                   // nothing can be saved
 	} // end of folder check
 	processedIdentifiers := map[string]bool{}                                // IDs already handled in this run
-	failureCount := 0                                                        // number of failures
+	failureMessages := []string{}                                            // every failure, repeated at the end
 	for _, downloadType := range []string{"1916296", "1916287", "1916289"} { // manuals, brochures, data
 		listedIdentifiers := map[string]bool{} // IDs returned by this list
 		for pageOffset := 0; ; {               // walk through every page
 			assets, totalResults, failure := fetchResultsPage(downloadType, pageOffset) // get one page
 			if failure != nil {                                                         // the request failed
-				slog.Error("page failed", "type", downloadType, "offset", pageOffset, "error", failure) // report it
-				failureCount++                                                                          // count it
-				break                                                                                   // go to the next type
+				slog.Error("page failed", "type", downloadType, "offset", pageOffset, "error", failure)                                 // report it
+				failureMessages = append(failureMessages, fmt.Sprintf("page type=%s offset=%d: %v", downloadType, pageOffset, failure)) // remember it
+				break                                                                                                                   // go to the next type
 			} // end of error check
 			newIdentifierCount := 0        // new IDs found on this page
 			for _, asset := range assets { // handle each asset
-				fileIdentifier := findFileIdentifier(asset) // locate its file ID
-				if fileIdentifier == "" {                   // no ID was found
-					slog.Warn("no file ID in asset", "asset", asset) // show the record so it can be fixed
-					failureCount++                                   // count it
-					continue                                         // next asset
+				fileIdentifier := findFileIdentifier(asset)                     // locate its file ID
+				address := fmt.Sprintf(downloadAddressTemplate, fileIdentifier) // normal download address
+				if fileIdentifier == "" {                                       // record has no file ID
+					link := fmt.Sprint(asset["assetUrl"])                  // where the record points
+					if !strings.HasSuffix(strings.ToLower(link), ".pdf") { // web page or other file
+						slog.Info("skip, not a PDF link", "name", asset["assetName"], "link", link) // not an error
+						continue                                                                    // next asset
+					} // end of link type check
+					if strings.HasPrefix(link, "/") { // relative link
+						link = siteAddress + link // make it complete
+					} // end of relative check
+					address = link                                                          // download the link itself
+					fileIdentifier = "link_" + sanitizeFileName(fmt.Sprint(asset["tcmId"])) // identifier from the record
 				} // end of ID check
 				if !listedIdentifiers[fileIdentifier] { // first time in this list
 					listedIdentifiers[fileIdentifier] = true // remember it
@@ -61,10 +71,10 @@ func main() { // program entry point
 					slog.Debug("duplicate in this run", "id", fileIdentifier) // note it
 					continue                                                  // next asset
 				} // end of duplicate check
-				processedIdentifiers[fileIdentifier] = true                        // remember the ID
-				if failure := downloadPDF(fileIdentifier, asset); failure != nil { // fetch and save it
-					slog.Error("download failed", "id", fileIdentifier, "error", failure) // report it
-					failureCount++                                                        // count it
+				processedIdentifiers[fileIdentifier] = true                                 // remember the ID
+				if failure := downloadPDF(fileIdentifier, address, asset); failure != nil { // fetch and save it
+					slog.Error("download failed", "id", fileIdentifier, "error", failure)                   // report it
+					failureMessages = append(failureMessages, fmt.Sprintf("file %s: %v", address, failure)) // remember it
 				} // end of download check
 			} // end of asset loop
 			pageOffset += len(assets)                                  // move past this page
@@ -73,25 +83,39 @@ func main() { // program entry point
 			} // end of stop check
 		} // end of page loop
 	} // end of type loop
-	slog.Info("finished", "unique_ids", len(processedIdentifiers), "failures", failureCount) // summary
-	if failureCount > 0 || len(processedIdentifiers) == 0 {                                  // something went wrong
+	for _, message := range failureMessages { // list the failures together
+		slog.Error("failed", "detail", message) // one line each
+	} // end of failure list
+	slog.Info("finished", "unique_ids", len(processedIdentifiers), "failures", len(failureMessages)) // summary
+	if len(failureMessages) > 0 || len(processedIdentifiers) == 0 {                                  // something went wrong
 		os.Exit(1) // signal it to the shell
 	} // end of exit check
 } // end of main
 
-func requestAddress(address string) (*http.Response, error) { // GET that rejects bad statuses
-	slog.Debug("GET", "url", address)            // log every request
-	response, failure := httpClient.Get(address) // send it
-	if failure != nil {                          // network problem
-		return nil, failure // pass it on
-	} // end of error check
-	slog.Debug("response", "status", response.Status, "type", response.Header.Get("Content-Type"), "bytes", response.ContentLength) // log the reply
-	if response.StatusCode != http.StatusOK {                                                                                       // not a success
-		response.Body.Close()                                    // release the connection
-		return nil, fmt.Errorf("bad status %s", response.Status) // report the status
-	} // end of status check
-	return response, nil // caller closes the body
-} // end of get
+func requestAddress(address string) (*http.Response, error) { // GET with retries that rejects bad statuses
+	var lastFailure error                                     // most recent problem
+	for attempt := 1; attempt <= maximumAttempts; attempt++ { // try a few times
+		slog.Debug("GET", "url", address, "attempt", attempt) // log every request
+		response, failure := httpClient.Get(address)          // send it
+		if failure != nil {                                   // network problem
+			lastFailure = failure // remember it
+		} else { // the server answered
+			slog.Debug("response", "status", response.Status, "type", response.Header.Get("Content-Type"), "bytes", response.ContentLength) // log the reply
+			if response.StatusCode == http.StatusOK {                                                                                       // success
+				return response, nil // caller closes the body
+			} // end of success check
+			response.Body.Close()                                                               // release the connection
+			lastFailure = fmt.Errorf("bad status %s", response.Status)                          // remember the status
+			if response.StatusCode < 500 && response.StatusCode != http.StatusTooManyRequests { // retrying will not help
+				break // give up now
+			} // end of permanent check
+		} // end of answer check
+		if attempt < maximumAttempts { // another try is left
+			time.Sleep(time.Duration(attempt) * 2 * time.Second) // wait a little longer each time
+		} // end of wait check
+	} // end of attempts
+	return nil, lastFailure // report the last problem
+} // end of requestAddress
 
 func fetchResultsPage(downloadType string, pageOffset int) ([]map[string]any, int, error) { // read one page of results
 	response, failure := requestAddress(fmt.Sprintf(searchAddressTemplate, pageSize, pageOffset, downloadType)) // call the API
@@ -157,7 +181,7 @@ func sanitizeFileName(text string) string { // make an allowed file name
 	return strings.Trim(name, "_") // no leading or trailing _
 } // end of clean
 
-func downloadPDF(fileIdentifier string, asset map[string]any) error { // save one PDF unless we have it
+func downloadPDF(fileIdentifier string, address string, asset map[string]any) error { // save one PDF unless we have it
 	matches, failure := filepath.Glob(filepath.Join(outputFolder, "*_"+fileIdentifier+".pdf")) // titled files with this ID
 	if failure != nil {                                                                        // bad pattern
 		return failure // pass it on
@@ -171,8 +195,8 @@ func downloadPDF(fileIdentifier string, asset map[string]any) error { // save on
 		slog.Debug("skip, already downloaded", "id", fileIdentifier, "file", matches[0]) // note it
 		return nil                                                                       // nothing to do
 	} // end of skip check
-	response, failure := requestAddress(fmt.Sprintf(downloadAddressTemplate, fileIdentifier)) // request the file
-	if failure != nil {                                                                       // request failed
+	response, failure := requestAddress(address) // request the file
+	if failure != nil {                          // request failed
 		return failure // pass it on
 	} // end of error check
 	defer response.Body.Close()                  // close when done
