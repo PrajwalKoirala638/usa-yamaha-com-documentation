@@ -47,12 +47,14 @@ import filecmp  # byte comparison
 import glob  # wildcard file name matching
 import importlib.metadata  # package versions
 import json  # saved list of PDFs that need more memory
+import logging  # messages from the libraries
 import hashlib  # text fingerprints
 import multiprocessing  # worker processes with time limits
 import os  # files, paths and environment variables
 import platform  # operating system details
 import pwd  # user name lookup
 import re  # regular expressions
+import reprlib  # shortened values for the log
 import resource  # memory limit for PDF helper processes
 import shutil  # file copying, moving and disk usage
 import signal  # handling of stop signals
@@ -311,7 +313,14 @@ thread_local = threading.local()  # per PDF job: memory failure and solo mode
 # must not be used by two threads at once.
 def with_git_lock(function):
     def locked(*arguments, **keywords):
+        asked = time.monotonic()
         with git_lock:
+            waited = time.monotonic() - asked
+            if waited >= 1:
+                write_log_message(
+                    "DEBUG",
+                    f"{function.__name__} waited {waited:.1f}s for the repository",
+                )
             return function(*arguments, **keywords)
 
     return locked
@@ -353,9 +362,138 @@ def write_log_message(level, message, caller_depth=1):  # print one log line
         milliseconds = int(now * 1000) % 1000  # for ordering fast events
         function_name = sys._getframe(caller_depth).f_code.co_name  # who is logging
         print(
-            f"{timestamp}.{milliseconds:03d} [{level:<7}] [pid {os.getpid()} {threading.current_thread().name}] {function_name}: {message}",
+            f"{timestamp}.{milliseconds:03d} [{level:<7}] [pid {os.getpid()} {threading.current_thread().name}] {function_name}: {hide_secrets(str(message))}",
             flush=True,
         )  # console
+
+
+# ---------------- Detailed logging ----------------
+
+# Small functions called so often that tracing them would bury everything else.
+UNTRACED_FUNCTIONS = {
+    "write_log_message",
+    "write_decision_message",
+    "log_function_call",
+    "log_system_event",
+    "hide_secrets",
+    "emit",
+    "locked",
+    "is_pdf",
+    "format_bytes",
+    "format_duration",
+    "get_current_time",
+    "stop_if_out_of_memory",
+}
+# Actions of Python that change files or use the network.
+LOGGED_EVENTS = {
+    "os.mkdir",
+    "os.remove",
+    "os.rename",
+    "os.rmdir",
+    "os.chmod",
+    "shutil.copyfile",
+    "shutil.copymode",
+    "shutil.move",
+    "shutil.rmtree",
+    "socket.getaddrinfo",
+    "socket.connect",
+    "socket.bind",
+}
+
+
+# Removes user names, passwords and tokens from web addresses.
+def hide_secrets(text):
+    return re.sub(r"(https?://)[^/@\s'\"]+@", r"\1***@", text)
+
+
+# Shortens long values so that one value cannot flood the console.
+class ShortRepr(reprlib.Repr):
+    def __init__(self):
+        super().__init__()
+        self.maxstring = self.maxother = 200
+        self.maxlist = self.maxtuple = self.maxdict = self.maxset = 5
+
+    def repr_str(self, value, level):
+        return super().repr_str(hide_secrets(value), level)
+
+    def repr_bytes(self, value, level):
+        return repr(value) if len(value) <= 80 else f"<{len(value)} bytes>"
+
+
+short_repr = ShortRepr().repr
+call_times = threading.local()  # when each running function started, per thread
+
+
+# Logs every function of this script: the values it was given, what it returned and how
+# long it took.
+def log_function_call(frame, event, argument):
+    code = frame.f_code
+    if (
+        event not in ("call", "return")
+        or code.co_filename != __file__
+        or code.co_name in UNTRACED_FUNCTIONS
+        or code.co_name.startswith("<")
+    ):
+        return
+    try:  # an error here would silently switch the tracing off
+        started = call_times.__dict__.setdefault("started", {})
+        if event == "call":
+            started[id(frame)] = time.monotonic()
+            names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+            values = ", ".join(
+                f"{name}={short_repr(frame.f_locals.get(name))}" for name in names
+            )
+            message = f"started ({values})"
+        else:
+            took = time.monotonic() - started.pop(id(frame), time.monotonic())
+            message = f"ended after {took:.3f}s, returned {short_repr(argument)}"
+    except Exception as error:
+        message = f"{event} (values cannot be shown: {type(error).__name__})"
+    write_log_message("DEBUG", message, caller_depth=2)
+
+
+# Logs file changes and network connections, including those made inside libraries.
+def log_system_event(event, arguments):
+    if event in LOGGED_EVENTS:
+        # the socket object is left out; only the address is of interest
+        shown = (
+            arguments[1:] if event.startswith(("socket.c", "socket.b")) else arguments
+        )
+        write_log_message("DEBUG", f"{event}: {', '.join(map(repr, shown))}")
+
+
+# Sends the messages of Paramiko (SSH) and Dulwich (Git) to the console.
+class ConsoleLogHandler(logging.Handler):
+    seen = set()
+
+    def emit(self, record):
+        message = f"{record.name}: {record.getMessage()}"
+        # Dulwich repeats the same configuration lines thousands of times: show once
+        if record.name == "dulwich.config":
+            if message in self.seen:
+                return
+            self.seen.add(message)
+        write_log_message("DEBUG", message)
+
+
+# Turns on the detailed logging in this process. Called in the main process and in
+# every helper process.
+def start_detailed_logging():
+    handler = ConsoleLogHandler()
+    for name in ("paramiko", "dulwich"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+    sys.addaudithook(log_system_event)
+    threading.setprofile(log_function_call)  # threads started from now on
+    sys.setprofile(log_function_call)  # this thread
+
+
+# Shows the progress messages that the Git server sends during fetch and push.
+def log_server_progress(data):
+    for line in data.decode(errors="replace").replace("\r", "\n").splitlines():
+        if line.strip():
+            write_log_message("DEBUG", f"server: {line.strip()}")
 
 
 # Logs, at DEBUG level, why a file was accepted or passed over. It names the function
@@ -721,7 +859,12 @@ def fetch_remote(root, url, ssh_settings, merge_reference, tracking_reference):
             "DEBUG",
             f"Fetching: asking the server for commits on {merge_reference.decode()} that are not here yet",
         )
-        result = client.fetch(path, repository, ref_prefix=[merge_reference])
+        result = client.fetch(
+            path,
+            repository,
+            ref_prefix=[merge_reference],
+            progress=log_server_progress,
+        )
         repository.refs[tracking_reference] = result.refs[merge_reference]
 
 
@@ -743,6 +886,7 @@ def push_remote(
             path,
             lambda references: {merge_reference: commit_id},
             repository.generate_pack_data,
+            progress=log_server_progress,
         )
         refused = (result.ref_status or {}).get(merge_reference)
         if refused:
@@ -1099,6 +1243,8 @@ def execute_in_worker(
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # the main process handles Ctrl+C
     configuration.LOG_LEVEL_NUMBER = log_level  # same level as the main process
     sys.stdout.reconfigure(errors="backslashreplace")  # odd names must not crash
+    if log_level == 1:
+        start_detailed_logging()
     write_log_message(
         "DEBUG",
         f"Helper process started to run {function.__name__} (a separate process, so a crash or hang cannot stop the main script)",
@@ -1121,6 +1267,27 @@ def execute_in_worker(
         )
     finally:  # in every case
         connection.close()  # close the pipe
+
+
+# Waits for the answer of a helper process and reports every 10 seconds that it is still
+# working and how much memory it uses. Returns False when the time limit is reached.
+def wait_for_answer(label, receiver, worker, timeout_seconds):
+    started = time.monotonic()
+    while True:
+        left = timeout_seconds - (time.monotonic() - started)
+        if left <= 0:
+            return False
+        if receiver.poll(min(10, left)):
+            return True
+        try:
+            memory = format_bytes(psutil.Process(worker.pid).memory_info().rss)
+        except psutil.Error:
+            memory = "unknown"
+        write_log_message(
+            "DEBUG",
+            f"[{label}] still working after {int(time.monotonic() - started)}s "
+            f"(process {worker.pid}, memory in use: {memory})",
+        )
 
 
 # Runs a function in a fresh process with a time limit, so a crash or hang in a library
@@ -1158,7 +1325,7 @@ def run_in_worker_process(
         f"[{label}] helper process {worker.pid} is running; waiting for its answer",
     )
     try:  # always clean up the worker
-        if not receiver.poll(timeout_seconds):  # no answer in time
+        if not wait_for_answer(label, receiver, worker, timeout_seconds):
             status, value = "timeout", "time limit reached"  # record the timeout
         else:  # an answer or a closed pipe
             try:  # reading may fail
@@ -2468,6 +2635,7 @@ def scan_for_blank_pages(root):
             path = os.path.join(folder, name)
             shown = os.path.relpath(path, root)
             checked += 1
+            write_log_message("DEBUG", f"BLANK CHECK '{shown}': looking at every page")
             try:
                 with pymupdf.open(path, filetype="pdf") as document:
                     blank = [
@@ -2764,7 +2932,13 @@ def ping_host(host):
 
 # Online means at least one of the two hosts answers.
 def check_internet():
-    online = any([ping_host(host) for host in PING_HOSTS])
+    answers = []
+    for host in PING_HOSTS:
+        answers.append(ping_host(host))
+        write_log_message(
+            "DEBUG", f"Ping {host}: {'answered' if answers[-1] else 'no answer'}"
+        )
+    online = any(answers)
     changed = online != runtime_state.online
     runtime_state.online = online
     write_log_message(
@@ -2881,6 +3055,11 @@ def push_in_background():
     while not stopping.is_set():
         wake_pusher.clear()
         if not runtime_state.online or get_oldest_unpushed_commit() is None:
+            write_log_message(
+                "DEBUG",
+                "Push thread is waiting: "
+                + ("nothing to push" if runtime_state.online else "no internet"),
+            )
             wake_pusher.wait(configuration.CHECK_INTERVAL_SECONDS)
             continue
         if push_oldest_commit():
@@ -2924,6 +3103,7 @@ def start_thread(name, function, *arguments):
     thread = threading.Thread(
         target=run_guarded, args=(function, *arguments), name=name, daemon=True
     )
+    write_log_message("DEBUG", f"Starting background thread '{name}'")
     thread.start()
     return thread
 
@@ -2994,6 +3174,8 @@ def stop_background_work():
 # then loops until stopped: PDFs, other files, push limits, heartbeat, sleep.
 def run_synchronization():  # startup and main loop
     apply_options()  # load settings
+    if configuration.LOG_LEVEL_NUMBER == 1:
+        start_detailed_logging()
     write_log_message(
         "INFO",
         "Auto git sync starting. Line format: date time [LEVEL] [process id] function: message. DEBUG=step detail, INFO=normal events, WARN=a problem, FATAL=the script stops, SUCCESS=push done",
@@ -3041,7 +3223,23 @@ def run_synchronization():  # startup and main loop
         if is_batch_ready(*figures):  # step 4: limit reached
             commit_batch()  # commit now; the push thread uploads it
         log_heartbeat_if_due(*figures)  # status line
+        log_overview(*figures)
         wake_scheduler.wait(configuration.CHECK_INTERVAL_SECONDS)
+
+
+# Logs what every part of the script is doing right now.
+@with_git_lock
+def log_overview(files, size, age):
+    tracking = runtime_state.repository.refs[get_upstream_branch().tracking]
+    write_log_message(
+        "DEBUG",
+        f"OVERVIEW cycle {runtime_state.cycle}: internet {'up' if runtime_state.online else 'down'}; "
+        f"{len(jobs)} of {configuration.PDF_WORKERS} workers busy; {len(waiting)} PDF(s) queued; "
+        f"batch {files} file(s), {format_bytes(size)}, {age}s old; "
+        f"{count_commits(runtime_state.repository.head(), tracking)} commit(s) not pushed",
+    )
+    for path, thread in jobs.items():
+        write_log_message("DEBUG", f"OVERVIEW {thread.name} is working on '{path}'")
 
 
 # Commits the staged batch on this computer and wakes the push thread.
